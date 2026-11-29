@@ -2,9 +2,11 @@
 
 A Claude Code plugin that stops Claude's work **before** you run out of your plan's usage, instead of in the middle of a job.
 
-- At **96%** of your 5-hour or weekly plan limit it warns you (a toast and the status line) and tells Claude to wrap up: save what the next session needs, start any long job that can finish on its own, tell you in one line, and stop.
+**It watches both of your plan's limits at once: the 5-hour limit and the weekly limit.** Whichever one gets close first triggers it, and the stop lifts when that limit resets (a few hours for the 5-hour limit, days for the weekly one).
+
+- At **96%** of either limit (5-hour or weekly) it warns you (a toast and the status line) and tells Claude to wrap up: save what the next session needs, start any long job that can finish on its own, tell you in one line, and stop.
 - At **98%** it stops Claude's work: the running turn is aborted, tool calls are denied and new prompts are held, so nothing is left half-done when the limit hits. Background jobs that are already running keep going.
-- When the limit window resets, the stop **lifts by itself**.
+- When that limit resets, the stop **lifts by itself**.
 
 Both numbers can be changed (see Settings). The guard reads your usage from the figures Claude Code already gets after every reply, so it costs nothing extra.
 

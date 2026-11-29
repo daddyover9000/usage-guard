@@ -6,13 +6,13 @@
   },
   "metadata": {
     "description": "usage-guard: stops Claude's work before you hit your Claude plan's usage limit.",
-    "version": "1.0.0"
+    "version": "1.0.1"
   },
   "plugins": [
     {
       "name": "usage-guard",
       "source": "./",
-      "description": "Stops Claude's work before you hit your plan limit: warns at 96%, stops at 98%, lifts by itself when the window resets."
+      "description": "Stops Claude's work before you hit your plan limits. It watches BOTH your 5-hour limit and your weekly limit: warns at 96%, stops at 98%, and lifts by itself when that limit resets."
     }
   ]
 }
