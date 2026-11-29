@@ -1,0 +1,43 @@
+{
+  "name": "usage-guard",
+  "version": "1.0.0",
+  "description": "Stops Claude's work before you hit your plan limit: warns at 96% of the 5-hour or weekly limit, stops at 98%, and lifts by itself when the window resets.",
+  "author": {
+    "name": "Quincy Stevenson",
+    "url": "https://github.com/daddyover9000"
+  },
+  "homepage": "https://github.com/daddyover9000/usage-guard",
+  "repository": "https://github.com/daddyover9000/usage-guard",
+  "license": "MIT",
+  "keywords": [
+    "usage",
+    "limits",
+    "rate-limit",
+    "guard",
+    "safety"
+  ],
+  "types": "./types/index.d.ts",
+  "userConfig": {
+    "warnAt": {
+      "type": "number",
+      "title": "Warn at (%)",
+      "description": "Percent of the 5-hour or weekly plan limit where the guard warns you and Claude (once per whole point).",
+      "default": 96,
+      "required": false
+    },
+    "stopAt": {
+      "type": "number",
+      "title": "Stop at (%)",
+      "description": "Percent of the 5-hour or weekly plan limit where the guard stops Claude's work (tool calls denied, new prompts held).",
+      "default": 98,
+      "required": false
+    },
+    "stopFlagFile": {
+      "type": "string",
+      "title": "Stop flag file (optional)",
+      "description": "A file the guard writes while it is stopped and removes when the stop lifts, so your own scripts can check it. Leave empty for none. ~ means your home folder.",
+      "default": "",
+      "required": false
+    }
+  }
+}
