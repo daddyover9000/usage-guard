@@ -17,6 +17,10 @@ const guard = atom({ plugin: 'usage-guard', key: 'guard' } as const, EMPTY)
 const COMMAND = 'usage-guard'
 const ALLOWED = new Set(['mcp__ccd_session_mgmt__get_usage'])     // read-only: the desktop app's usage card stays readable
 const FAILED_SAFE = 'Usage guard: stopped (its own check failed, so it stays stopped). Type /usage-guard resume to go on.'
+// A hook waiting on a $ call has no time limit of its own, and every session waits for session.start before its first
+// prompt. So the guard never makes Claude wait on it: session.start returns at once, and a check that takes longer than
+// this goes on with the last state while it finishes in the background.
+const CHECK_MS = 2_000
 
 // the person's settings (userConfig), read when the module loads; a change in /config reloads it
 const cfg: { lim: Limits; options?: PluginOptions } = { lim: DEFAULTS }
@@ -75,6 +79,12 @@ async function check($: EngineInterface, limits?: readonly SessionRateLimit[]): 
   return n
 }
 
+/** check, but never hold Claude up longer than CHECK_MS: past that, go on with the state as last read */
+function checkSoon($: EngineInterface): Promise<UsageGuard> {
+  const late = $.clock.sleep(CHECK_MS).then(() => read($, guard))
+  return Promise.race([check($), late])
+}
+
 /** the note for Claude (the warning), handed over once */
 async function takeNote($: EngineInterface): Promise<string | undefined> {
   const { note } = await read($, guard)
@@ -100,20 +110,23 @@ export const register: Register = (on, options) => {
   cfg.options = options
 
   on('session.start', async ($, e, next) => {
-    await $.command.register({
-      name: COMMAND,
-      description: `Usage guard (stops at ${cfg.lim.stop}%): status, resume (go on anyway), on (re-arm), stop (stop now)`,
-      argumentHint: '[status|resume|on|stop]',
-      immediate: true,
-    })
-    startTimer($)
-    await check($).catch(() => undefined)
-    return next(e)
+    const started = await next(e)                     // the session starts first; the guard sets itself up after
+    void (async () => {
+      await $.command.register({
+        name: COMMAND,
+        description: `Usage guard (stops at ${cfg.lim.stop}%): status, resume (go on anyway), on (re-arm), stop (stop now)`,
+        argumentHint: '[status|resume|on|stop]',
+        immediate: true,
+      })
+      startTimer($)
+      await check($)
+    })().catch(() => undefined)
+    return started
   })
 
-  on('session.measure', async ($, e, next) => {
+  on('session.measure', ($, e, next) => {
     startTimer($)
-    if (e.changed.includes('rateLimits')) await check($, e.rateLimits)
+    if (e.changed.includes('rateLimits')) void check($, e.rateLimits).catch(() => undefined)
     return next(e)
   })
 
@@ -130,7 +143,7 @@ export const register: Register = (on, options) => {
 
   on('tool.call', async ($, e, next) => {
     startTimer($)
-    const g = await check($)
+    const g = await checkSoon($)
     if (g.isStopped && !ALLOWED.has(String(e.tool))) return { deny: stopNote(g, await $.clock.now()) }
     const ran = await next(e)
     if (ran.deny !== undefined) return ran
@@ -141,7 +154,7 @@ export const register: Register = (on, options) => {
   on('prompt.submit', async ($, e, next) => {
     if (e.command?.name === COMMAND || /^\s*\/usage-guard\b/.test(e.text)) return next(e)    // never lock out the override
     startTimer($)
-    const g = await check($)
+    const g = await checkSoon($)
     if (g.isStopped) return { drop: dropText(g, await $.clock.now()) }
     const note = await takeNote($)
     return next(note === undefined ? e : { ...e, context: [...(e.context ?? []), note] })

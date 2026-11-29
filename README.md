@@ -56,7 +56,7 @@ Set when you install, or later in `/config`:
 
 ## Development
 
-`claude plugin validate .` checks the plugin; `claude plugin test .` runs its 18 tests (`tests/guard.test.ts`).
+`claude plugin validate .` checks the plugin; `claude plugin test .` runs its 22 tests (`tests/guard.test.ts`).
 
 ## License
 

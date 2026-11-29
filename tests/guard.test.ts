@@ -2,7 +2,7 @@
 import type { On, SessionRateLimit } from 'claude-code'
 import { describe, expect, mock, test } from 'claude-code/testing'
 
-import { EMPTY, FAST_POLL_MS, SLOW_POLL_MS, decide, flagPathFrom, limitsFrom, manualStop, pollEvery, resume, topWindow } from '../hooks/logic'
+import { EMPTY, FAST_POLL_MS, SLOW_POLL_MS, decide, flagPathFrom, limitsFrom, manualStop, pollEvery, resume, statusLine, topWindow } from '../hooks/logic'
 
 const T0 = Date.parse('2026-11-28T03:00:00Z')
 const HOUR = 3_600_000
@@ -74,6 +74,10 @@ describe('the rules', () => {
     expect(decide(drill, read([win('five_hour', 20)]), T0 + 1).next.isStopped).toBe(true)
     expect(resume(drill, T0 + 2).isStopped).toBe(false)
   })
+
+  test('9b. a stop by hand reads "STOPPED by hand" in the status line, not "at 0% manual"', () => {
+    expect(statusLine(manualStop(EMPTY), T0)).toBe('usage guard: STOPPED by hand · /usage-guard resume')
+  })
 })
 
 // ---- the hooks, through the engine: a fake usage reading, files in memory, a clock that moves on command ----
@@ -81,7 +85,7 @@ const HOME = '/Users/q'
 const FLAG = `${HOME}/guard/.usage_stop`
 const WITH_FLAG = { options: { stopFlagFile: '~/guard/.usage_stop' } }
 
-function world(on: On, limits: { now: SessionRateLimit[]; isBroken?: boolean }) {
+function world(on: On, limits: { now: SessionRateLimit[]; isBroken?: boolean; isHung?: boolean }) {
   const clock = mock.clock(on, { now: T0 })
   mock.env(on, { HOME })
   const files = new Map<string, string>()
@@ -91,6 +95,7 @@ function world(on: On, limits: { now: SessionRateLimit[]; isBroken?: boolean }) 
   // stand-ins for calls on $ answer { value }; the events (tool.call, prompt.submit) answer their own result
   on('session.usage', () => {
     if (limits.isBroken) throw new Error('usage unreadable')
+    if (limits.isHung) return new Promise(() => undefined) as never      // a read that never answers
     usageReads += 1
     return { value: { startedAt: T0, context: { window: 1_000_000 }, rateLimits: limits.now } } as never
   })
@@ -201,6 +206,35 @@ describe('the hooks', () => {
     expect((a.context ?? []).join(' ')).toContain('At 90% the guard stops')
     limits.now = [win('five_hour', 90.5)]
     expect((await $.tool.call(ls)).deny).toContain('STOPPED')
+  })
+})
+
+describe('never holding Claude up', () => {
+  test('19. a session starts even if reading usage never answers', async ($, on) => {
+    world(on, { now: [win('five_hour', 50)], isHung: true })
+    on('session.start', (_, e) => ({ cwd: e.cwd }))
+    const started = await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true } as never)
+    expect(started).toBeDefined()
+  })
+
+  test('20. a tool call goes on within 2 s if reading usage never answers, using the last state', async ($, on) => {
+    const limits: { now: SessionRateLimit[]; isHung?: boolean } = { now: [win('five_hour', 50)] }
+    const w = world(on, limits)
+    expect((await $.tool.call(ls)).deny).toBeUndefined()       // a normal read first
+    limits.isHung = true
+    const pending = $.tool.call(ls)
+    await w.clock.advance(2_000)
+    expect((await pending).deny).toBeUndefined()
+  })
+
+  test('21. a stopped guard stays stopped when reading usage hangs (the last state is a stop)', async ($, on) => {
+    const limits: { now: SessionRateLimit[]; isHung?: boolean } = { now: [win('five_hour', 99)] }
+    const w = world(on, limits)
+    expect((await $.tool.call(ls)).deny).toBeDefined()
+    limits.isHung = true
+    const pending = $.tool.call(ls)
+    await w.clock.advance(2_000)
+    expect((await pending).deny).toBeDefined()
   })
 })
 

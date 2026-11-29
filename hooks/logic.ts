@@ -132,6 +132,7 @@ export const dropText = (g: UsageGuard, now: number): string => {
 
 export function statusLine(g: UsageGuard, now: number, lim: Limits = DEFAULTS): string | undefined {
   const w = g.last
+  if (g.isStopped && g.isManual) return 'usage guard: STOPPED by hand · /usage-guard resume'
   if (g.isStopped) return `usage guard: STOPPED${g.stoppedBy ? ` at ${g.stoppedBy.percent}% ${label(g.stoppedBy.kind)}` : ''} · /usage-guard resume`
   if (g.overrideUntil !== undefined) return `usage guard: resumed by hand${w ? ` (${w.percent}% ${label(w.kind)})` : ''}`
   if (w === undefined || w.percent < Math.min(FAST_FROM, lim.warn)) return undefined
