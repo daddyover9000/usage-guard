@@ -6,7 +6,7 @@ A Claude Code plugin that stops Claude's work **before** you run out of your pla
 
 - At **96%** of either limit (5-hour or weekly) it warns you (a toast and the status line) and tells Claude to wrap up: save what the next session needs, start any long job that can finish on its own, tell you in one line, and stop.
 - At **98%** it stops Claude's work: the running turn is aborted, tool calls are denied and new prompts are held, so nothing is left half-done when the limit hits. Background jobs that are already running keep going.
-- When that limit resets, the stop **lifts by itself**.
+- When that limit resets, the stop **lifts by itself**, even when it resets early (see "Sessions share their newest reading").
 
 Both numbers can be changed (see Settings). The guard reads your usage from the figures Claude Code already gets after every reply, so it costs nothing extra.
 
@@ -48,6 +48,27 @@ Set when you install, or later in `/config`:
 | Warn at (%) | 96 | where the warning starts (once per whole percent) |
 | Stop at (%) | 98 | where Claude's work stops |
 | Stop flag file | none | a file the guard writes while stopped and removes when the stop lifts, so your own scripts can check it (`~` is your home folder) |
+| Shared reading file | `~/.claude/usage-guard-reading.json` (in Claude's config folder) | where sessions share their newest usage reading; `off` turns sharing off; two accounts must never share one file |
+
+## Sessions share their newest reading
+
+A stopped session gets no replies, so it never gets new usage figures of its own. On its own it would stay stopped until
+its *old* reading said the limit resets, even when the limit really reset earlier. So every session that gets a reply
+adds those figures to a small shared file in Claude's config folder (`~/.claude/usage-guard-reading.json`, or under
+`CLAUDE_CONFIG_DIR`, so each account has its own). It is written to a temporary file first, then moved into place. Every
+check reads it and merges it with the session's own figures, one limit window at a time:
+
+- **A later window wins**: if another session's reply shows a window that started later, the old one reset, so a stopped
+  session lifts.
+- **Inside one window the higher figure wins**, whatever the dates, because usage only grows inside a window. So a stale,
+  lower figure never lifts a real stop, and another session's 98% stops this one too.
+- Only figures that came with a reply are shared, never an idle session's old ones.
+- A session that has no figures of its own yet (a new one) goes by its own only, so its first reply can always fetch real
+  figures, even when the shared ones are stale.
+- A stop by hand (`/usage-guard stop`) never lifts on shared figures: only `/usage-guard resume` lifts it.
+- A stop flag left behind by a session that is stopped or closed is removed when a fresh reading (under 10 minutes old,
+  and no older than the flag) is under the line. Only a flag this guard wrote at the limit: never a hand stop's flag,
+  never a file it didn't write.
 
 ## Good to know
 
@@ -58,7 +79,12 @@ Set when you install, or later in `/config`:
 
 ## Development
 
-`claude plugin validate .` checks the plugin; `claude plugin test .` runs its 22 tests (`tests/guard.test.ts`).
+`claude plugin validate .` checks the plugin; `claude plugin test .` runs its 43 tests (`tests/guard.test.ts`).
+
+## Changes
+
+- 1.1.0: sessions share their newest usage reading, so a stopped session lifts when the limit resets early, and a stop
+  flag left by a stuck or closed session is cleaned up. New setting: Shared reading file.
 
 ## License
 

@@ -1,6 +1,6 @@
 {
   "name": "usage-guard",
-  "version": "1.0.1",
+  "version": "1.1.0",
   "description": "Stops Claude's work before you hit your plan limits. It watches BOTH your 5-hour limit and your weekly limit: warns at 96%, stops at 98%, and lifts by itself when that limit resets.",
   "author": {
     "name": "Quincy Stevenson",
@@ -36,6 +36,13 @@
       "type": "string",
       "title": "Stop flag file (optional)",
       "description": "A file the guard writes while it is stopped and removes when the stop lifts, so your own scripts can check it. Leave empty for none. ~ means your home folder.",
+      "default": "",
+      "required": false
+    },
+    "readingFile": {
+      "type": "string",
+      "title": "Shared reading file",
+      "description": "Where sessions share their newest usage reading, so a stopped session sees the limit reset. Empty = usage-guard-reading.json in Claude's config folder (one per account). Type off to turn sharing off. Two accounts must never share one file.",
       "default": "",
       "required": false
     }

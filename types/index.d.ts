@@ -17,6 +17,12 @@ export type UsageGuard = {
   last?: UsageWindow
   /** When usage was last read. */
   readAt?: number
+  /** When this session's own figures last came with a reply (a real, fresh reading). */
+  ownReadAt?: number
+  /** This session's own plan figures as last seen (figuresKey), to tell when a reply brought new ones. */
+  ownKey?: string
+  /** 'shared': the last reading used was another session's (newer than this session's own). */
+  lastFrom?: 'shared'
   /** A note for the model, attached to the next tool result or prompt, then cleared. */
   note?: string
   /** The guard wrote the stop flag file (so it may remove it when the stop lifts). */

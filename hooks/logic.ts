@@ -24,15 +24,125 @@ export function limitsFrom(o: PluginOptions | undefined): Limits {
   return { warn, stop }
 }
 
+const withHome = (raw: string, home: string | undefined): string | undefined =>
+  raw === '~' || raw.startsWith('~/') ? (home === undefined ? undefined : home + raw.slice(1)) : raw
+
 /** the stop flag file's path: '' = none, a leading ~ = the home folder */
 export function flagPathFrom(o: PluginOptions | undefined, home: string | undefined): string | undefined {
   const raw = typeof o?.stopFlagFile === 'string' ? o.stopFlagFile.trim() : ''
-  if (raw === '') return undefined
-  if (raw === '~' || raw.startsWith('~/')) return home === undefined ? undefined : home + raw.slice(1)
-  return raw
+  return raw === '' ? undefined : withHome(raw, home)
 }
 
-const isPlanWindow = (kind: string): boolean => kind.startsWith('five_hour') || kind.startsWith('seven_day')
+// ---- the shared reading: the best figures any session on this computer got, so a stopped session (which never gets a
+// reply, so never new figures of its own) can see the limit reset ----
+export const READING_NAME = 'usage-guard-reading.json'
+export const FRESH_MS = 10 * 60_000          // a reading this new may clear a stop flag another session left behind
+const CLOCK_SLACK_MS = 60_000                 // a reading dated further ahead than this is broken, not new
+const SAME_WINDOW_MS = 5 * 60_000             // reset times this close are the same window
+
+/** the shared reading file's path: 'off' = none; '' = in Claude's config folder (one file per account) */
+export function readingPathFrom(o: PluginOptions | undefined, home: string | undefined, configDir?: string): string | undefined {
+  const raw = typeof o?.readingFile === 'string' ? o.readingFile.trim() : ''
+  if (raw.toLowerCase() === 'off') return undefined
+  if (raw !== '') return withHome(raw, home)
+  const dir = configDir !== undefined && configDir.trim() !== '' ? withHome(configDir.trim().replace(/\/+$/, ''), home) : withHome('~/.claude', home)
+  return dir === undefined ? undefined : `${dir}/${READING_NAME}`
+}
+
+export const isPlanWindow = (kind: string): boolean => kind.startsWith('five_hour') || kind.startsWith('seven_day')
+
+/** figures and when they came (ms); readAt absent = unknown */
+export type Reading = { limits: readonly SessionRateLimit[]; readAt?: number }
+
+const planOnly = (limits: readonly SessionRateLimit[]): SessionRateLimit[] =>
+  limits.filter(w => isPlanWindow(w.kind)).map(w => ({ kind: w.kind, percentUsed: w.percentUsed, resetsAt: w.resetsAt }))
+
+/** the plan figures as one string, to tell when they changed */
+export const figuresKey = (limits: readonly SessionRateLimit[]): string =>
+  JSON.stringify(planOnly(limits).map(w => [w.kind, w.percentUsed, w.resetsAt ?? null]).sort())
+
+const resetMs = (w: SessionRateLimit): number => (w.resetsAt === undefined ? NaN : Date.parse(w.resetsAt))
+
+/** one window from two readings: a later window wins (it started later); inside one window the higher figure wins, since
+ *  usage only grows inside a window. Only when a reset time is missing does the newer reading decide. */
+function pickWindow(a: SessionRateLimit, aAt: number | undefined, b: SessionRateLimit, bAt: number | undefined): SessionRateLimit {
+  const ta = resetMs(a)
+  const tb = resetMs(b)
+  if (Number.isFinite(ta) && Number.isFinite(tb)) {
+    if (Math.abs(ta - tb) <= SAME_WINDOW_MS) return b.percentUsed > a.percentUsed ? b : a
+    return tb > ta ? b : a
+  }
+  return (bAt ?? -Infinity) > (aAt ?? -Infinity) ? b : a
+}
+
+/** two readings made one, window by window (a window only one of them has is kept) */
+export function mergeReadings(a: Reading, b: Reading | undefined): Reading {
+  if (b === undefined) return { limits: planOnly(a.limits), readAt: a.readAt }
+  const pa = planOnly(a.limits)
+  const pb = planOnly(b.limits)
+  const kinds = [...new Set([...pa, ...pb].map(w => w.kind))]
+  const limits = kinds.map(k => {
+    const wa = pa.find(w => w.kind === k)
+    const wb = pb.find(w => w.kind === k)
+    return wa !== undefined && wb !== undefined ? pickWindow(wa, a.readAt, wb, b.readAt) : (wa ?? wb) as SessionRateLimit
+  })
+  const readAt = a.readAt === undefined ? b.readAt : b.readAt === undefined ? a.readAt : Math.max(a.readAt, b.readAt)
+  return { limits, readAt }
+}
+
+/** the shared file's text; undefined when there is no plan window to share */
+export function readingText(limits: readonly SessionRateLimit[], readAt: number): string | undefined {
+  const windows = planOnly(limits)
+  return windows.length === 0 ? undefined : `${JSON.stringify({ v: 1, mark: MARK, readAt, windows })}\n`
+}
+
+const isWindow = (w: unknown): w is SessionRateLimit => {
+  if (typeof w !== 'object' || w === null) return false
+  const o = w as Record<string, unknown>
+  return typeof o.kind === 'string' && isPlanWindow(o.kind) && typeof o.percentUsed === 'number' && Number.isFinite(o.percentUsed) &&
+    (o.resetsAt === undefined || (typeof o.resetsAt === 'string' && Number.isFinite(Date.parse(o.resetsAt))))
+}
+
+/** the shared file read back; anything not written by this guard, dated ahead of the clock, or without a plan window is ignored */
+export function parseReading(text: unknown, now: number): Reading | undefined {
+  if (typeof text !== 'string') return undefined
+  let o: unknown
+  try { o = JSON.parse(text) } catch { return undefined }
+  if (typeof o !== 'object' || o === null) return undefined
+  const r = o as Record<string, unknown>
+  if (r.v !== 1 || r.mark !== MARK || typeof r.readAt !== 'number' || !Number.isFinite(r.readAt)) return undefined
+  if (r.readAt > now + CLOCK_SLACK_MS || !Array.isArray(r.windows) || r.windows.length > 16) return undefined
+  const windows = r.windows.filter(isWindow)
+  return windows.length === 0 ? undefined : { limits: planOnly(windows), readAt: r.readAt }
+}
+
+/** which figures count: this session's own merged with the shared ones. A session with no figures of its own (new, or
+ *  just restarted) goes by its own only, so its first reply can always fetch real figures, even when the shared ones are
+ *  stale after an early reset */
+export function pickReading(own: Reading, shared: Reading | undefined): Reading & { isShared: boolean } {
+  if (shared === undefined || !own.limits.some(w => isPlanWindow(w.kind))) return { ...own, isShared: false }
+  const m = mergeReadings(own, shared)
+  return { ...m, isShared: figuresKey(m.limits) !== figuresKey(own.limits) }
+}
+
+export const isFresh = (readAt: number | undefined, now: number): boolean =>
+  readAt !== undefined && readAt <= now + CLOCK_SLACK_MS && now - readAt <= FRESH_MS
+
+/** a stop flag left by any session may go when a fresh reading is under the line (never on a hand stop, never on no figures) */
+export const mayClearFlag = (g: UsageGuard, readAt: number | undefined, top: UsageWindow | null, now: number, lim: Limits = DEFAULTS): boolean =>
+  !g.isManual && !g.isStopped && top !== null && top.percent < lim.stop && isFresh(readAt, now)
+
+/** a flag this guard wrote at the limit (not a hand stop, not a file of someone else's) */
+export const isLimitFlag = (text: unknown): boolean =>
+  typeof text === 'string' && text.includes(MARK) && !text.includes(`${MARK}: manual stop`)
+
+/** a limit flag that a reading taken at `readAt` may end: the flag is no newer than the reading (its first line is the time
+ *  it was written; a flag written after the reading belongs to a stop the reading knows nothing of) */
+export function isFlagEndedBy(text: unknown, readAt: number | undefined): boolean {
+  if (!isLimitFlag(text) || readAt === undefined) return false
+  const writtenAt = Date.parse(String(text).split('\n', 1)[0] ?? '')
+  return Number.isFinite(writtenAt) && writtenAt <= readAt
+}
 
 /** the fullest plan window still running (a reading whose window has since reset counts as reset); null off a subscription */
 export function topWindow(limits: readonly SessionRateLimit[], now: number): UsageWindow | null {
@@ -141,7 +251,7 @@ export function statusLine(g: UsageGuard, now: number, lim: Limits = DEFAULTS): 
 
 export function statusText(g: UsageGuard, now: number, lim: Limits = DEFAULTS): string {
   const w = g.last
-  const reading = w ? `${pct(w)} used, resets ${inTime(w.resetsAt, now)}` : 'no plan-limit reading yet (none until a reply, or not on a subscription)'
+  const reading = w ? `${pct(w)} used, resets ${inTime(w.resetsAt, now)}${g.lastFrom === 'shared' ? ' (with newer figures from another session)' : ''}` : 'no plan-limit reading yet (none until a reply, or not on a subscription)'
   const state = g.isStopped ? 'STOPPED (tool calls denied, new prompts dropped)'
     : g.overrideUntil !== undefined ? `resumed by hand until the window resets (${inTime(new Date(g.overrideUntil).toISOString(), now)}); /usage-guard on re-arms`
     : `armed: warns at ${lim.warn}%, stops at ${lim.stop}%`

@@ -2,7 +2,10 @@
 import type { On, SessionRateLimit } from 'claude-code'
 import { describe, expect, mock, test } from 'claude-code/testing'
 
-import { EMPTY, FAST_POLL_MS, SLOW_POLL_MS, decide, flagPathFrom, limitsFrom, manualStop, pollEvery, resume, statusLine, topWindow } from '../hooks/logic'
+import {
+  EMPTY, FAST_POLL_MS, FRESH_MS, SLOW_POLL_MS, decide, flagPathFrom, isFlagEndedBy, isLimitFlag, limitsFrom, manualStop, mayClearFlag,
+  mergeReadings, parseReading, pickReading, pollEvery, readingPathFrom, readingText, resume, statusLine, topWindow,
+} from '../hooks/logic'
 
 const T0 = Date.parse('2026-11-28T03:00:00Z')
 const HOUR = 3_600_000
@@ -85,10 +88,12 @@ const HOME = '/Users/q'
 const FLAG = `${HOME}/guard/.usage_stop`
 const WITH_FLAG = { options: { stopFlagFile: '~/guard/.usage_stop' } }
 
-function world(on: On, limits: { now: SessionRateLimit[]; isBroken?: boolean; isHung?: boolean }) {
+function world(on: On, limits: { now: SessionRateLimit[]; isBroken?: boolean; isHung?: boolean; isFsHung?: boolean; isMvBroken?: boolean },
+  env: Record<string, string> = {}) {
   const clock = mock.clock(on, { now: T0 })
-  mock.env(on, { HOME })
+  mock.env(on, { HOME, ...env })
   const files = new Map<string, string>()
+  const dirs = new Set<string>()
   const runs: string[][] = []
   const toasts: string[] = []
   let usageReads = 0
@@ -99,8 +104,16 @@ function world(on: On, limits: { now: SessionRateLimit[]; isBroken?: boolean; is
     usageReads += 1
     return { value: { startedAt: T0, context: { window: 1_000_000 }, rateLimits: limits.now } } as never
   })
-  on('fs.exists', (_$, e) => ({ value: files.has(e.path) }) as never)
+  const hang = () => new Promise(() => undefined) as never
+  on('fs.exists', (_$, e) => (limits.isFsHung ? hang() : ({ value: files.has(e.path) || dirs.has(e.path) }) as never))
+  on('fs.stat', (_$, e) => {
+    if (limits.isFsHung) return hang()
+    if (dirs.has(e.path)) return { value: { kind: 'dir', size: 0, mtimeMs: 0, isLink: false } } as never
+    if (!files.has(e.path)) throw new Error(`ENOENT: ${e.path}`)
+    return { value: { kind: 'file', size: files.get(e.path)?.length ?? 0, mtimeMs: 0, isLink: false } } as never
+  })
   on('fs.write', (_$, e) => {
+    if (limits.isFsHung) return hang()
     files.set(e.path, e.text)
     return { value: undefined } as never
   })
@@ -113,6 +126,12 @@ function world(on: On, limits: { now: SessionRateLimit[]; isBroken?: boolean; is
     const argv = [...(e as unknown as { argv: string[] }).argv]
     runs.push(argv)
     if (argv[0] === 'rm') files.delete(argv[argv.length - 1] ?? '')
+    if (argv[0] === 'mv' && limits.isMvBroken) return { value: { exitCode: 1, stdout: '', stderr: 'mv: failed' } } as never
+    if (argv[0] === 'mv') {
+      const [src, dst] = argv.slice(-2) as [string, string]
+      files.set(dst, files.get(src) ?? '')
+      files.delete(src)
+    }
     return { value: { exitCode: 0, stdout: '', stderr: '' } } as never
   })
   on('ui.toast', (_$, e) => {
@@ -122,8 +141,9 @@ function world(on: On, limits: { now: SessionRateLimit[]; isBroken?: boolean; is
   on('ui.status', () => ({ value: undefined }) as never)
   on('turn.abort', () => ({ value: undefined }) as never)
   on('command.register', (_$, e) => ({ value: { command: e.name } }) as never)
+  on('session.measure', (_$, e) => ({ changed: e.changed }))
   on('tool.call', () => ({ result: { stdout: 'ok', stderr: '', interrupted: false } }) as never)
-  return { clock, files, runs, toasts, usageReads: () => usageReads }
+  return { clock, files, dirs, runs, toasts, usageReads: () => usageReads }
 }
 
 const ls = { tool: 'Bash', command: 'ls', description: 'List files' } as never
@@ -250,5 +270,272 @@ describe('the settings', () => {
     expect(flagPathFrom({ stopFlagFile: '' }, HOME)).toBeUndefined()
     expect(flagPathFrom({ stopFlagFile: '~/x/.stop' }, HOME)).toBe(`${HOME}/x/.stop`)
     expect(flagPathFrom({ stopFlagFile: '/tmp/.stop' }, HOME)).toBe('/tmp/.stop')
+  })
+})
+
+// ---- the shared reading (1.1.0): a stopped session never gets a reply, so it reads the best figures another session got ----
+const MIN = 60_000
+const SHARED = `${HOME}/.claude/usage-guard-reading.json`
+const flagAt = (at: number) => `${new Date(at).toISOString()}\nset by usage-guard: 98.5% of the 5-hour limit, resets 2026-11-28T06:00:00.000Z\n`
+const LIMIT_FLAG = flagAt(T0)
+const HAND_FLAG = `${new Date(T0).toISOString()}\nset by usage-guard: manual stop\n`
+type Limits = { now: SessionRateLimit[] }
+/** a reply in THIS session: session.usage() holds its figures, and the engine pushes them (a whole-point move) */
+const reply = ($: { session: { measure: (i: never) => Promise<unknown> } }, limits: Limits, now: SessionRateLimit[]) => {
+  limits.now = now
+  return $.session.measure({ context: { window: 1_000_000 }, rateLimits: now, changed: ['rateLimits'] } as never)
+}
+/** another session's reply: it shares its figures */
+const otherSession = (files: Map<string, string>, limits: SessionRateLimit[], at: number) =>
+  files.set(SHARED, readingText(limits, at) ?? '')
+const sharedTop = (files: Map<string, string>, now: number) => topWindow(parseReading(files.get(SHARED), now)?.limits ?? [], now)
+
+describe('the shared reading: rules', () => {
+  test('22. where it lives: in Claude\'s config folder (one file per account); "off" turns it off', () => {
+    expect(readingPathFrom({}, HOME)).toBe(SHARED)
+    expect(readingPathFrom({ readingFile: '', stopFlagFile: '~/guard/.usage_stop' }, HOME)).toBe(SHARED)
+    expect(readingPathFrom({}, HOME, '~/.claude-work/')).toBe(`${HOME}/.claude-work/usage-guard-reading.json`)
+    expect(readingPathFrom({ readingFile: ' OFF ' }, HOME)).toBeUndefined()
+    expect(readingPathFrom({ readingFile: '~/r.json' }, HOME, '/x')).toBe(`${HOME}/r.json`)
+  })
+
+  test('23. only this guard\'s own, dated, plan-window readings count (broken, foreign, v2, future, no plan window = ignored)', () => {
+    const text = readingText([win('five_hour', 50), win('spend_limit', 120)], T0)
+    expect(parseReading(text, T0)).toEqual({ limits: [win('five_hour', 50)], readAt: T0 })
+    expect(readingText([win('spend_limit', 50)], T0)).toBeUndefined()        // an API-key session shares nothing
+    for (const bad of ['{oops', 'null', '[]', '"x"', JSON.stringify({ v: 1, readAt: T0, windows: [win('five_hour', 1)] }),
+      (text ?? '').replace('"v":1', '"v":2'), readingText([win('five_hour', 50)], T0 + 5 * MIN),
+      JSON.stringify({ v: 1, mark: 'set by usage-guard', readAt: T0, windows: [{ kind: 'five_hour', percentUsed: '9' }] })]) {
+      expect(parseReading(bad, T0)).toBeUndefined()
+    }
+    expect(parseReading(undefined, T0)).toBeUndefined()
+  })
+
+  test('24. merging, window by window: a later window wins; inside one window the higher figure wins, whatever the dates', () => {
+    const own98 = { limits: [win('five_hour', 98.5, 3 * HOUR)], readAt: T0 }
+    const reset50 = { limits: [win('five_hour', 50, 5 * HOUR)], readAt: T0 + HOUR }        // a new window: the limit reset
+    expect(pickReading(own98, reset50)).toEqual({ ...reset50, isShared: true })
+    const older50 = { limits: [win('five_hour', 50, 3 * HOUR)], readAt: T0 + 2 * HOUR }    // the same window, lower: stale
+    expect(pickReading(own98, older50)).toEqual({ limits: own98.limits, readAt: T0 + 2 * HOUR, isShared: false })
+    expect(pickReading({ limits: [win('five_hour', 50)] }, { limits: [win('five_hour', 99)], readAt: T0 }).limits).toEqual([win('five_hour', 99)])
+    const weekly = { limits: [win('five_hour', 40), win('seven_day', 98.5, 50 * HOUR)], readAt: T0 }
+    expect(topWindow(mergeReadings(weekly, { limits: [win('five_hour', 41)], readAt: T0 + MIN }).limits, T0)?.percent).toBe(98.5)
+    const noReset = { kind: 'five_hour', percentUsed: 30 }
+    expect(mergeReadings({ limits: [noReset], readAt: T0 }, { limits: [{ ...noReset, percentUsed: 10 }], readAt: T0 + 1 }).limits)
+      .toEqual([{ ...noReset, percentUsed: 10, resetsAt: undefined }])                     // no reset time: the newer reading
+    expect(pickReading({ limits: [] }, { limits: [win('five_hour', 99)], readAt: T0 }).isShared).toBe(false)   // a new session
+    expect(pickReading(own98, undefined).isShared).toBe(false)
+  })
+
+  test('25. a flag goes only on a FRESH reading under the line that is no older than the flag; never a hand stop or a foreign file', () => {
+    const low = { kind: 'five_hour', percent: 50 }
+    expect(mayClearFlag(EMPTY, T0, low, T0 + FRESH_MS)).toBe(true)
+    expect(mayClearFlag(EMPTY, T0, low, T0 + FRESH_MS + 1)).toBe(false)                // stale
+    expect(mayClearFlag(EMPTY, undefined, low, T0)).toBe(false)                        // undated
+    expect(mayClearFlag(EMPTY, T0, { ...low, percent: 98 }, T0)).toBe(false)           // at the line
+    expect(mayClearFlag(EMPTY, T0, null, T0)).toBe(false)                              // no figures
+    expect(mayClearFlag(manualStop(EMPTY), T0, low, T0)).toBe(false)
+    expect(mayClearFlag({ ...EMPTY, isManual: true }, T0, low, T0)).toBe(false)     // a hand stop's mark alone holds it
+    expect(isLimitFlag(LIMIT_FLAG)).toBe(true)
+    expect(isLimitFlag(HAND_FLAG)).toBe(false)
+    expect(isLimitFlag('my own notes')).toBe(false)
+    expect(isFlagEndedBy(LIMIT_FLAG, T0)).toBe(true)
+    expect(isFlagEndedBy(flagAt(T0 + MIN), T0)).toBe(false)                         // written after the reading
+    expect(isFlagEndedBy(HAND_FLAG, T0 + HOUR)).toBe(false)
+    expect(isFlagEndedBy('set by usage-guard: 98% of the 5-hour limit\n', T0)).toBe(false)   // undated
+  })
+})
+
+describe('the shared reading: hooks', () => {
+  test('26. a stopped session lifts when another session\'s reply shows the limit reset early (the bug); the flag goes; no flapping', WITH_FLAG, async ($, on) => {
+    const limits: Limits = { now: [] }
+    const w = world(on, limits)
+    await reply($, limits, [win('five_hour', 98.5)])           // its last reply: 98.5% -> stopped
+    expect((await $.tool.call(ls)).deny).toContain('STOPPED')
+    expect(w.files.get(FLAG)).toContain('set by usage-guard')
+    expect(sharedTop(w.files, T0)?.percent).toBe(98.5)         // it shared its figures
+    expect([...w.files.keys()].some(k => k.endsWith('.tmp'))).toBe(false)                   // written beside, moved over
+    await w.clock.advance(20 * MIN)
+    otherSession(w.files, [win('five_hour', 50, 5 * HOUR)], T0 + 20 * MIN)                // a new window: it reset early
+    expect((await $.tool.call(ls)).deny).toBeUndefined()
+    expect(w.files.has(FLAG)).toBe(false)
+    expect(w.toasts.join(' ')).toContain('reset')
+    expect((await $.command.run({ command: 'usage-guard', args: 'status' } as never)).text).toContain('another session')
+    expect((await $.tool.call(ls)).deny).toBeUndefined()      // its own 98.5% is the old window: no flapping
+  })
+
+  test('27. a lower figure for the SAME window is stale, whatever its date: it stays stopped', WITH_FLAG, async ($, on) => {
+    const limits: Limits = { now: [] }
+    const w = world(on, limits)
+    await reply($, limits, [win('five_hour', 98.5)])
+    await w.clock.advance(10 * MIN)
+    otherSession(w.files, [win('five_hour', 50)], T0 + 10 * MIN)
+    expect((await $.tool.call(ls)).deny).toContain('STOPPED')
+    expect(w.files.get(FLAG)).toContain('set by usage-guard')
+  })
+
+  test('28. a stop by hand never lifts on shared figures, and its flag stays', WITH_FLAG, async ($, on) => {
+    const limits: Limits = { now: [] }
+    const w = world(on, limits)
+    await reply($, limits, [win('five_hour', 20)])
+    await $.command.run({ command: 'usage-guard', args: 'stop' } as never)
+    await w.clock.advance(MIN)
+    otherSession(w.files, [win('five_hour', 10, 5 * HOUR)], T0 + MIN)
+    expect((await $.tool.call(ls)).deny).toContain('STOPPED')
+    expect(w.files.get(FLAG)).toContain('manual stop')
+  })
+
+  test('29. another session\'s 99% stops a session whose own reading is an old 50%', async ($, on) => {
+    const limits: Limits = { now: [] }
+    const w = world(on, limits)
+    await reply($, limits, [win('five_hour', 50)])
+    expect((await $.tool.call(ls)).deny).toBeUndefined()
+    await w.clock.advance(5 * MIN)
+    otherSession(w.files, [win('five_hour', 99)], T0 + 5 * MIN)
+    expect((await $.tool.call(ls)).deny).toContain('99% of the 5-hour limit')
+  })
+
+  test('30. a new session (no figures of its own yet) still gets its first reply when the shared reading says 99%', async ($, on) => {
+    const limits: Limits = { now: [] }
+    const w = world(on, limits)
+    otherSession(w.files, [win('five_hour', 99)], T0)
+    expect((await $.tool.call(ls)).deny).toBeUndefined()      // stale after an early reset? only a reply can tell
+    await reply($, limits, [win('five_hour', 99)])             // the reply says 99% is real
+    expect((await $.tool.call(ls)).deny).toBeDefined()
+  })
+
+  test('31. flag clean-up: a limit flag another session left goes on a fresh low reading; a hand-stop flag, a foreign file and a stale reading leave it', WITH_FLAG, async ($, on) => {
+    const limits: Limits = { now: [] }
+    const w = world(on, limits)
+    w.files.set(FLAG, LIMIT_FLAG)                              // its writer is stuck or closed
+    await reply($, limits, [win('five_hour', 50)])
+    expect(w.files.has(FLAG)).toBe(false)
+    for (const kept of [HAND_FLAG, 'my own notes\n']) {
+      w.files.set(FLAG, kept)
+      await reply($, limits, [win('five_hour', 51)])
+      expect(w.files.get(FLAG)).toBe(kept)
+    }
+    w.files.set(FLAG, LIMIT_FLAG)
+    await w.clock.advance(FRESH_MS + MIN)                     // its last reply is now 11 min old, and nothing newer is shared
+    await $.tool.call(ls)
+    expect(w.files.get(FLAG)).toBe(LIMIT_FLAG)
+  })
+
+  test('32. only real plan figures are shared: none from an API-key session; what is there is merged, not lost', async ($, on) => {
+    const limits: Limits = { now: [] }
+    const w = world(on, limits)
+    await reply($, limits, [win('spend_limit', 50)])
+    expect(w.files.has(SHARED)).toBe(false)
+    otherSession(w.files, [win('five_hour', 60), win('seven_day', 30, 50 * HOUR)], T0)
+    await reply($, limits, [win('five_hour', 40)])             // lower, same window: the 60 stays, and so does the weekly
+    expect(parseReading(w.files.get(SHARED), T0)?.limits).toEqual([win('five_hour', 60), win('seven_day', 30, 50 * HOUR)])
+  })
+
+  test('32b. with readingFile "off" nothing is shared or read', { options: { readingFile: 'off' } }, async ($, on) => {
+    const limits: Limits = { now: [] }
+    const w = world(on, limits)
+    await reply($, limits, [win('five_hour', 50)])
+    expect(w.files.size).toBe(0)
+  })
+
+  test('33. a broken shared file never breaks a check (it is ignored, and the next reply replaces it)', async ($, on) => {
+    const limits: Limits = { now: [] }
+    const w = world(on, limits)
+    await reply($, limits, [win('five_hour', 50)])
+    w.files.set(SHARED, '{"v":1,"mark":"set by usage-guard","readAt":')
+    expect((await $.tool.call(ls)).deny).toBeUndefined()
+    await reply($, limits, [win('five_hour', 51)])
+    expect(parseReading(w.files.get(SHARED), T0)?.limits).toEqual([win('five_hour', 51)])
+    w.files.set(SHARED, readingText([win('five_hour', 99)], T0 + 10 * HOUR) ?? '')   // dated in the future: broken
+    expect((await $.tool.call(ls)).deny).toBeUndefined()
+    await reply($, limits, [win('five_hour', 52)])
+    expect(parseReading(w.files.get(SHARED), T0)?.limits).toEqual([win('five_hour', 52)])
+  })
+})
+
+describe('the shared reading: found in review', () => {
+  test('34. figures a reply brought without a whole-point move still count (98.1% beats another session\'s older 97.6%), and the other session\'s flag stays', WITH_FLAG, async ($, on) => {
+    const limits: Limits = { now: [] }
+    const w = world(on, limits)
+    await reply($, limits, [win('five_hour', 97.3)])
+    await w.clock.advance(MIN)
+    otherSession(w.files, [win('five_hour', 97.6)], T0 + MIN)
+    await w.clock.advance(MIN)
+    limits.now = [win('five_hour', 98.1)]                      // +0.8: no push from the engine
+    w.files.set(FLAG, flagAt(T0 + 2 * MIN))                   // the other session stopped on its own 98.1
+    expect((await $.tool.call(ls)).deny).toContain('STOPPED')
+    expect(w.files.get(FLAG)).toContain('set by usage-guard')
+    expect(sharedTop(w.files, T0 + 2 * MIN)?.percent).toBe(98.1)   // and it shares them
+  })
+
+  test('35. a weekly stop does not lift on another session\'s reading that carries only the 5-hour window', WITH_FLAG, async ($, on) => {
+    const limits: Limits = { now: [] }
+    const w = world(on, limits)
+    await reply($, limits, [win('five_hour', 40), win('seven_day', 98.5, 50 * HOUR)])
+    expect((await $.tool.call(ls)).deny).toContain('STOPPED')
+    await w.clock.advance(MIN)
+    otherSession(w.files, [win('five_hour', 41)], T0 + MIN)
+    expect((await $.tool.call(ls)).deny).toContain('STOPPED')
+    expect(w.files.get(FLAG)).toContain('set by usage-guard')
+  })
+
+  test('36. lifting at the reset leaves a hand-stop flag another session wrote since', WITH_FLAG, async ($, on) => {
+    const limits: Limits = { now: [] }
+    const w = world(on, limits)
+    await reply($, limits, [win('five_hour', 98.5)])
+    expect((await $.tool.call(ls)).deny).toContain('STOPPED')
+    w.files.set(FLAG, HAND_FLAG)
+    await w.clock.advance(MIN)
+    otherSession(w.files, [win('five_hour', 20, 5 * HOUR)], T0 + MIN)
+    expect((await $.tool.call(ls)).deny).toBeUndefined()
+    expect(w.files.get(FLAG)).toBe(HAND_FLAG)
+  })
+
+  test('37. a limit flag written AFTER this session\'s last reading stays (sharing off: its writer\'s figures never came here)',
+    { options: { stopFlagFile: '~/guard/.usage_stop', readingFile: 'off' } }, async ($, on) => {
+      const limits: Limits = { now: [] }
+      const w = world(on, limits)
+      await reply($, limits, [win('five_hour', 97)])
+      await w.clock.advance(5 * MIN)
+      w.files.set(FLAG, flagAt(T0 + 5 * MIN))
+      await w.clock.advance(3 * MIN)                          // the idle timer checks
+      await $.tool.call(ls)
+      expect(w.files.get(FLAG)).toBe(flagAt(T0 + 5 * MIN))
+    })
+
+  test('38. each account has its own file: a work account (CLAUDE_CONFIG_DIR) never reads this one\'s', async ($, on) => {
+    const limits: Limits = { now: [] }
+    const w = world(on, limits, { CLAUDE_CONFIG_DIR: `${HOME}/.claude-work` })
+    await reply($, limits, [win('five_hour', 98.5)])
+    otherSession(w.files, [win('five_hour', 20, 5 * HOUR)], T0)   // the personal account's file
+    expect((await $.tool.call(ls)).deny).toContain('STOPPED')
+    expect(sharedTop(w.files, T0)?.percent).toBe(20)                // untouched
+    expect(w.files.has(`${HOME}/.claude-work/usage-guard-reading.json`)).toBe(true)
+  })
+
+  test('39. the file is never left half-done or littered: a failed move removes the temp file; a folder at the path is left alone', async ($, on) => {
+    const limits: { now: SessionRateLimit[]; isMvBroken?: boolean } = { now: [], isMvBroken: true }
+    const w = world(on, limits)
+    await reply($, limits, [win('five_hour', 50)])
+    expect([...w.files.keys()]).toEqual([])
+    limits.isMvBroken = false
+    w.dirs.add(SHARED)
+    await reply($, limits, [win('five_hour', 51)])
+    expect([...w.files.keys()]).toEqual([])
+  })
+
+  test('40. a reply\'s check never holds Claude up: it goes on within 2 s if the files hang', async ($, on) => {
+    const limits: { now: SessionRateLimit[]; isFsHung?: boolean } = { now: [], isFsHung: true }
+    const w = world(on, limits)
+    const pending = reply($, limits, [win('five_hour', 50)])
+    await w.clock.advance(2_000)
+    expect(await pending).toEqual({ changed: ['rateLimits'] })
+  })
+
+  test('41. an idle session never shares: the timer re-reads but writes nothing (its figures may be old)', async ($, on) => {
+    const w = world(on, { now: [win('five_hour', 85)] })
+    await $.tool.call(ls)
+    await w.clock.advance(SLOW_POLL_MS * 2)
+    expect(w.files.size).toBe(0)
   })
 })

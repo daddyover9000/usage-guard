@@ -7,9 +7,10 @@ import { atom, read, update } from 'claude-code'
 import type { EngineInterface, PluginOptions, Register, SessionRateLimit } from 'claude-code'
 
 import type { UsageGuard } from '../types'
-import type { Actions, Limits } from './logic'
+import type { Actions, Limits, Reading } from './logic'
 import {
-  DEFAULTS, EMPTY, FAST_POLL_MS, MARK, decide, dropText, flagPathFrom, flagText, label, limitsFrom, manualStop, pollEvery, rearm,
+  DEFAULTS, EMPTY, FAST_POLL_MS, MARK, decide, dropText, figuresKey, flagPathFrom, flagText, isFlagEndedBy, isLimitFlag, isPlanWindow,
+  label, limitsFrom, manualStop, mayClearFlag, mergeReadings, parseReading, pickReading, pollEvery, readingPathFrom, readingText, rearm,
   resume, statusLine, statusText, stopNote, topWindow, warnNote,
 } from './logic'
 
@@ -46,10 +47,51 @@ async function clearFlag($: EngineInterface): Promise<void> {
   if (typeof text === 'string' && text.includes(MARK)) await $.process.run(['rm', '-f', path])   // only the guard's own
 }
 
+/** remove the flag only if it is a limit flag of this guard (never a hand stop's, never someone else's file); with
+ *  `endedBy`, only one written no later than that reading (its writer may be stopped or closed) */
+async function clearLimitFlag($: EngineInterface, endedBy?: { readAt?: number }): Promise<boolean> {
+  const path = await flagPath($)
+  if (path === undefined || !(await $.fs.exists(path))) return false
+  const text = await $.fs.read(path)
+  if (endedBy === undefined ? !isLimitFlag(text) : !isFlagEndedBy(text, endedBy.readAt)) return false
+  await $.process.run(['rm', '-f', path], { timeoutMs: 5_000 })
+  return true
+}
+
+async function readingPath($: EngineInterface): Promise<string | undefined> {
+  return readingPathFrom(cfg.options, await $.env.get('HOME'), await $.env.get('CLAUDE_CONFIG_DIR'))
+}
+
+/** the newest figures any session here got with a reply (none, or anything unreadable, = undefined) */
+async function readShared($: EngineInterface, path: string | undefined, now: number): Promise<Reading | undefined> {
+  if (path === undefined || !(await $.fs.exists(path))) return undefined
+  return parseReading(await $.fs.read(path), now)
+}
+
+const tmpTag = (): string => {
+  try { return Math.random().toString(36).slice(2, 10) } catch { return 'tmp' }
+}
+
+/** share figures that just came with a reply, merged with what is there (window by window, so nothing known is lost):
+ *  written beside the file, then moved over it, so a reader never sees half a file */
+async function shareReading($: EngineInterface, limits: readonly SessionRateLimit[], now: number): Promise<void> {
+  const path = await readingPath($)
+  if (path === undefined || !limits.some(w => isPlanWindow(w.kind))) return
+  const kind = await $.fs.stat(path).then(st => st.kind, () => 'none')
+  if (kind !== 'file' && kind !== 'none') return                   // a folder or something else there: leave it alone
+  const there = kind === 'file' ? await readShared($, path, now).catch(() => undefined) : undefined
+  const text = readingText(mergeReadings({ limits, readAt: now }, there).limits, now)
+  if (text === undefined) return
+  const tmp = `${path}.${now}-${tmpTag()}.tmp`
+  await $.fs.write(tmp, text)
+  const moved = await $.process.run(['mv', '-f', tmp, path], { timeoutMs: 5_000 }).catch(() => undefined)
+  if (moved?.exitCode !== 0) await $.process.run(['rm', '-f', tmp], { timeoutMs: 5_000 }).catch(() => undefined)
+}
+
 async function act($: EngineInterface, g: UsageGuard, a: Actions, now: number): Promise<UsageGuard> {
   let n = g
   if (a.lift) {
-    if (n.isFlagOurs) await clearFlag($).catch(() => undefined)
+    if (n.isFlagOurs) await clearLimitFlag($).catch(() => undefined)     // a hand-stop flag written since is not ours to end
     n = { ...n, isFlagOurs: undefined, note: undefined }
     $.ui.toast('Usage guard: the limit window reset. Claude can work again.')
   }
@@ -67,13 +109,28 @@ async function act($: EngineInterface, g: UsageGuard, a: Actions, now: number): 
   return n
 }
 
-/** read usage (pushed figures, or the latest the session holds: free), apply the rules, act, keep the state */
-async function check($: EngineInterface, limits?: readonly SessionRateLimit[]): Promise<UsageGuard> {
+/** read usage (pushed figures, or the latest the session holds: free; or another session's, when newer), apply the rules,
+ *  act, keep the state */
+async function check($: EngineInterface, pushed?: readonly SessionRateLimit[]): Promise<UsageGuard> {
   const now = await $.clock.now()
-  const rateLimits = limits ?? (await $.session.usage()).rateLimits
-  const { next, actions } = decide(await read($, guard), topWindow(rateLimits, now), now, cfg.lim)
-  const n = await act($, next, actions, now)
-  await update($, guard, () => n)
+  const own = pushed ?? (await $.session.usage()).rateLimits
+  let g = await read($, guard)
+  // the engine pushes figures only on a whole-point move, but each reply updates session.usage(): figures that differ from
+  // the last ones seen came with a later reply, so they are fresh too (the first look only notes them: they may be old)
+  const key = figuresKey(own)
+  if (pushed === undefined && key !== g.ownKey) {
+    const isNew = g.ownKey !== undefined && own.some(w => isPlanWindow(w.kind))
+    await update($, guard, cur => ({ ...cur, ownKey: key, ownReadAt: isNew ? now : cur.ownReadAt }))
+    if (isNew) await shareReading($, own, now).catch(() => undefined)
+    g = await read($, guard)
+  }
+  const shared = await readingPath($).then(p => readShared($, p, now)).catch(() => undefined)
+  const pick = pickReading({ limits: own, readAt: g.ownReadAt }, shared)
+  const top = topWindow(pick.limits, now)
+  const { next, actions } = decide({ ...g, lastFrom: pick.isShared ? 'shared' : undefined }, top, now, cfg.lim)
+  let n = await act($, next, actions, now)
+  if (mayClearFlag(n, pick.readAt, top, now, cfg.lim) && (await clearLimitFlag($, pick).catch(() => false))) n = { ...n, isFlagOurs: undefined }
+  await update($, guard, cur => ({ ...n, ownReadAt: cur.ownReadAt, ownKey: cur.ownKey }))
   live.isStoppedNow = n.isStopped
   $.ui.status(statusLine(n, now, cfg.lim))
   return n
@@ -124,9 +181,22 @@ export const register: Register = (on, options) => {
     return started
   })
 
-  on('session.measure', ($, e, next) => {
+  // figures pushed with a reply: the only real, fresh reading. Kept as this session's own and shared with the others
+  // (never figures from the timer or session.usage(): an idle session holds old ones, and sharing those as new would lift
+  // a real stop)
+  on('session.measure', async ($, e, next) => {
     startTimer($)
-    if (e.changed.includes('rateLimits')) void check($, e.rateLimits).catch(() => undefined)
+    if (e.changed.includes('rateLimits')) {
+      const fresh = (async () => {
+        const now = await $.clock.now()
+        if (e.rateLimits.some(w => isPlanWindow(w.kind))) {
+          await update($, guard, g => ({ ...g, ownReadAt: now, ownKey: figuresKey(e.rateLimits) }))
+          await shareReading($, e.rateLimits, now).catch(() => undefined)
+        }
+        await check($, e.rateLimits)
+      })().catch(() => undefined)
+      await Promise.race([fresh, $.clock.sleep(CHECK_MS)])
+    }
     return next(e)
   })
 
